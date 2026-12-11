@@ -16,11 +16,13 @@ Let AI agents control your Home Assistant smart home devices via [MCP (Model Con
 
 | Tool | Description | Required Params | Optional Params |
 |---|---|---|---|
-| `ha_call_service` | Call a HA service (turn on/off lights, set temperature, etc.) | domain, service | url, token, body |
-| `ha_get_states` | Get entity states | — | url, token, entity_id |
+| `ha_call_service` | Call a HA service (turn on/off lights, set temperature, etc.) | domain, service | body |
+| `ha_get_states` | Get entity states | — | entity_id |
 | `ha_lookup_service` | Look up service parameter info | — | domain, service |
 
-All tools accept `url` and `token` as direct parameters, or fall back to `HA_URL` and `HA_TOKEN` environment variables.
+**Keep credentials local.** Set `HA_URL` and `HA_TOKEN` in the environment of the process that launches the MCP server. Never paste a long-lived access token into an AI chat, pass it as a tool argument, or commit it to a repository. If you previously pasted a real token into a chat, revoke it in Home Assistant and create a replacement.
+
+**Version note:** This guide describes the legacy public `main` branch. The unreleased default read-only mode and write allowlist are not present here. This documentation update does not change runtime behavior.
 
 ## Quick Start
 
@@ -55,9 +57,7 @@ Edit `claude_desktop_config.json`:
 
 ### Other MCP Clients
 
-Works with any MCP client that supports stdio transport. You can also pass credentials directly in conversation:
-
-> "Turn on the living room light, HA address is http://192.168.1.100:8123, token is xxxxx"
+In other MCP clients that support stdio, configure the same environment variables for the MCP server process in the client's local settings. In chat, describe only what you want done, such as “Turn on the living room light,” without an address or token.
 
 ## Testing
 
