@@ -1,6 +1,6 @@
 {
   "name": "ha-mcp-server",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Home Assistant MCP Server — 通过 MCP 协议让 AI Agent 直接控制 Home Assistant 设备",
   "type": "module",
   "main": "ha-mcp-server.mjs",
@@ -9,10 +9,11 @@
   },
   "files": [
     "ha-mcp-server.mjs",
-    "ha-service-dict.mjs"
+    "ha-service-dict.mjs",
+    "lib/"
   ],
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22"
   },
   "keywords": [
     "home-assistant",
@@ -26,5 +27,9 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/weyand138-netizen/Home-assistant-AI-agent-mcp"
+  },
+  "scripts": {
+    "start": "node ha-mcp-server.mjs",
+    "test": "node --test"
   }
 }

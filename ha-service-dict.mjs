@@ -7,6 +7,27 @@
 
 // prettier-ignore
 export const haServiceDict = [
+  // Fields for light, switch and climate come from the Home Assistant action references.
+  { domain: 'light', service: 'turn_on', description: '打开灯光', needsEntityId: true, fields: [
+    { name: 'brightness', required: false, description: '亮度，整数 0–255' },
+  ] },
+  { domain: 'light', service: 'turn_off', description: '关闭灯光', needsEntityId: true, fields: [] },
+  { domain: 'light', service: 'toggle', description: '切换灯光开关', needsEntityId: true, fields: [] },
+  { domain: 'switch', service: 'turn_on', description: '打开开关', needsEntityId: true, fields: [] },
+  { domain: 'switch', service: 'turn_off', description: '关闭开关', needsEntityId: true, fields: [] },
+  { domain: 'switch', service: 'toggle', description: '切换开关状态', needsEntityId: true, fields: [] },
+  { domain: 'climate', service: 'set_temperature', description: '设置目标温度', needsEntityId: true, fields: [
+    { name: 'temperature', required: false, description: '单一目标温度' },
+    { name: 'target_temp_high', required: false, description: '目标温度上限，使用范围时与下限同时设置' },
+    { name: 'target_temp_low', required: false, description: '目标温度下限，使用范围时与上限同时设置' },
+    { name: 'hvac_mode', required: false, description: '应用温度前切换的运行模式' },
+  ] },
+  { domain: 'climate', service: 'set_hvac_mode', description: '设置温控运行模式', needsEntityId: true, fields: [
+    { name: 'hvac_mode', required: true, description: '该设备支持的运行模式' },
+  ] },
+  { domain: 'climate', service: 'turn_on', description: '开启温控设备', needsEntityId: true, fields: [] },
+  { domain: 'climate', service: 'turn_off', description: '关闭温控设备', needsEntityId: true, fields: [] },
+
   // ── persistent_notification ──
   { domain: 'persistent_notification', service: 'create', description: '创建持久通知', needsEntityId: false, fields: [
     { name: 'message', required: true, description: '通知消息内容', example: 'Please check your configuration.' },
@@ -325,12 +346,14 @@ export function lookupService(domain, service) {
 /**
  * 将服务信息格式化为可读文本
  */
-export function formatServiceInfo(info) {
+export function formatServiceInfo(info, tag = '') {
   const lines = [
-    `服务: ${info.domain}.${info.service}`,
+    `服务: ${info.domain}.${info.service}${tag}`,
     `说明: ${info.description}`,
     `需要 entity_id: ${info.needsEntityId ? '是' : '否'}`,
   ]
+
+  if (info.source) lines.splice(1, 0, 'source: ' + info.source)
 
   if (info.fields.length > 0) {
     lines.push('参数字段:')
@@ -362,4 +385,21 @@ export function listServices(domain) {
   return haServiceDict
     .filter(s => s.domain === domain)
     .map(s => s.service)
+}
+
+export function searchServices(domain = '', service = '', catalog = haServiceDict) {
+  const domainQuery = domain.toLowerCase()
+  const serviceQuery = service.toLowerCase()
+  const exact = catalog.filter(entry =>
+    (!domainQuery || entry.domain === domainQuery) && (!serviceQuery || entry.service === serviceQuery))
+  if (exact.length) return exact
+  return catalog.filter(entry => entry.domain.includes(domainQuery) && entry.service.includes(serviceQuery))
+}
+
+export function mergeServiceCatalog({ entries, source }) {
+  const catalog = entries ? [...entries.values()].map(entry => ({ ...entry, source })) : []
+  for (const entry of haServiceDict) {
+    if (!entries?.has(entry.domain + '.' + entry.service)) catalog.push({ ...entry, source: 'static' })
+  }
+  return catalog
 }

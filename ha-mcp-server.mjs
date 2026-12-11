@@ -1,105 +1,41 @@
 #!/usr/bin/env node
 
-/**
- * Home Assistant MCP 服务器
- *
- * 通过 MCP stdio 协议向 AI Agent 提供 Home Assistant 控制能力。
- * 零外部依赖，只需要 Node.js 18+ 环境。
- *
- * 使用方式 — 在支持 MCP 的客户端中添加：
- *   {
- *     "mcpServers": {
- *       "ha": {
- *         "command": "node",
- *         "args": ["路径/ha-mcp-server.mjs"]
- *       }
- *     }
- *   }
- *
- * 可选环境变量：
- *   HA_URL    默认 HA 服务器地址（如 http://192.168.1.100:8123）
- *   HA_TOKEN  默认 HA 访问令牌
- *   也可以在调用工具时通过 url/token 参数传入
- */
+// Home Assistant MCP server over stdio. HA credentials come from the server environment.
 
-import { haServiceDict, lookupService, formatServiceInfo, listDomains, listServices } from './ha-service-dict.mjs'
+import { readFileSync } from 'node:fs'
+import { formatServiceInfo, lookupService, mergeServiceCatalog, searchServices } from './ha-service-dict.mjs'
+import { isIdentifier, loadConfig } from './lib/config.mjs'
+import { HaMcpError, toToolResult } from './lib/errors.mjs'
+import { createHaClient } from './lib/ha-client.mjs'
+import { isRecord, JsonRpcError, startJsonRpc } from './lib/jsonrpc.mjs'
+import { createLogger } from './lib/logger.mjs'
+import { truncateText } from './lib/output.mjs'
+import { checkWriteMode, createPolicy, isHardDenied } from './lib/policy.mjs'
+import { createWriteLimiter } from './lib/ratelimit.mjs'
+import { redactAttributes, redactString } from './lib/redact.mjs'
+import { createServicesCache } from './lib/services-cache.mjs'
+import { formatStates, stateOptions, stateProperties } from './lib/states.mjs'
+import { extractTargets, parseServiceBody, withCheckedTargets } from './lib/targets.mjs'
 
-// ============================================================
-// MCP 协议 — JSON-RPC 2.0 over stdio
-// ============================================================
-
-process.stdin.setEncoding('utf-8')
-process.stdin.on('data', handleMessage)
-
-/** 当前请求 id → AbortController */
-const pending = new Map()
-
-// 处理 stdin 的 JSON-RPC 消息（可能一次收到多行）
-let buffer = ''
-function handleMessage(chunk) {
-  buffer += chunk
-  const lines = buffer.split('\n')
-  // 最后一段可能不完整，留到下次
-  buffer = lines.pop() || ''
-
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed)
-      continue
-    try {
-      const msg = JSON.parse(trimmed)
-      handleRequest(msg).catch(err => {
-        if (msg.id != null) {
-          writeJsonrpcError(msg.id, -32603, `Internal error: ${err.message}`)
-        }
-      })
-    }
-    catch (err) {
-      // 非法 JSON — 忽略非 JSON-RPC 消息
-    }
-  }
-}
-
-async function handleRequest(msg) {
-  const { id, method, params } = msg
-
-  // 通知类消息（无 id）
-  if (id == null) {
-    if (method === 'notifications/initialized') {
-      // 握手完成，啥也不做
-      return
-    }
-    // 其他通知忽略
-    return
-  }
-
-  switch (method) {
-    case 'initialize':
-      return handleInitialize(id, params)
-
-    case 'tools/list':
-      return handleToolsList(id)
-
-    case 'tools/call':
-      return handleToolsCall(id, params)
-
-    default:
-      writeJsonrpcError(id, -32601, `Method not found: ${method}`)
-  }
-}
-
-function writeJsonrpc(id, result) {
-  const msg = JSON.stringify({ jsonrpc: '2.0', id, result })
-  process.stdout.write(msg + '\n')
-}
-
-function writeJsonrpcError(id, code, message, data) {
-  const error = { code, message }
-  if (data != null)
-    error.data = data
-  const msg = JSON.stringify({ jsonrpc: '2.0', id, error })
-  process.stdout.write(msg + '\n')
-}
+const {
+  config, issues, writePolicy, policyIssues, unknown, logLevel, redactLocation, redactionToken, maxOutputChars,
+} = loadConfig(process.env)
+const redaction = { token: redactionToken, redactLocation }
+const log = createLogger({ level: logLevel, redaction })
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+const supportedVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
+let initialized = false
+const haClient = config ? createHaClient(config, { version, log }) : null
+const servicesCache = config && config.servicesCacheTtlMs !== null
+  ? createServicesCache(haClient.getServices, {
+    ttlMs: config.servicesCacheTtlMs,
+    redaction,
+    onError: (code, context) => log('warn', 'error', { ...context, code }),
+  })
+  : null
+const evaluatePolicy = createPolicy(writePolicy.allowActions)
+const writeLimiter = createWriteLimiter(writePolicy.maxCallsPerMinute)
+const invalidMode = policyIssues.some(({ variable }) => variable === 'HA_POLICY_MODE')
 
 // ============================================================
 // 工具定义
@@ -107,18 +43,17 @@ function writeJsonrpcError(id, code, message, data) {
 
 const HA_CALL_SERVICE_TOOL = {
   name: 'ha_call_service',
-  description: '调用 Home Assistant 的服务来控制智能家居设备，如开关灯、设置温度、添加购物项等',
+  description: '调用服务端允许的 Home Assistant 服务。写操作默认关闭\nCall an explicitly authorized Home Assistant service.',
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
   inputSchema: {
     type: 'object',
+    additionalProperties: false,
     properties: {
-      url: {
-        type: 'string',
-        description: 'HA 服务器地址，如 http://192.168.1.100:8123。可通过环境变量 HA_URL 设置默认值',
-      },
-      token: {
-        type: 'string',
-        description: 'HA 长期访问令牌。可通过环境变量 HA_TOKEN 设置默认值',
-      },
       domain: {
         type: 'string',
         description: '服务 domain，如 light、switch、climate、shopping_list 等',
@@ -128,8 +63,8 @@ const HA_CALL_SERVICE_TOOL = {
         description: '服务名称，如 turn_on、add_item、set_temperature 等',
       },
       body: {
-        type: 'string',
-        description: '请求体 JSON 字符串，如 {"entity_id":"light.living_room","brightness":255}',
+        type: 'object',
+        description: '服务数据对象，目标放在 entity_id 字段中，如 {"entity_id":"light.test_lamp","brightness":255}',
       },
     },
     required: ['domain', 'service'],
@@ -138,93 +73,36 @@ const HA_CALL_SERVICE_TOOL = {
 
 const HA_GET_STATES_TOOL = {
   name: 'ha_get_states',
-  description: '获取 Home Assistant 中所有或指定实体的状态，如灯是否亮着、温度多少、门是否开着',
+  annotations: { readOnlyHint: true },
+  description: '读取 Home Assistant 实体状态，可按域或关键词筛选并分页\nRead filtered, paginated Home Assistant entity states.',
   inputSchema: {
     type: 'object',
-    properties: {
-      url: {
-        type: 'string',
-        description: 'HA 服务器地址。可通过环境变量 HA_URL 设置默认值',
-      },
-      token: {
-        type: 'string',
-        description: 'HA 长期访问令牌。可通过环境变量 HA_TOKEN 设置默认值',
-      },
-      entity_id: {
-        type: 'string',
-        description: '可选，指定实体 ID 如 light.living_room。不传则返回全部实体摘要',
-      },
-    },
+    additionalProperties: false,
+    properties: stateProperties,
     required: [],
   },
 }
 
 const HA_LOOKUP_SERVICE_TOOL = {
   name: 'ha_lookup_service',
-  description: '查询 Home Assistant 服务的参数信息。如果不确定某个服务需要什么参数，先用此工具查询。支持模糊搜索 domain',
+  annotations: { readOnlyHint: true },
+  description: '按域和服务名称搜索 Home Assistant 服务元数据\nSearch live, cached or static Home Assistant service metadata.',
   inputSchema: {
     type: 'object',
+    additionalProperties: false,
     properties: {
-      url: {
-        type: 'string',
-        description: '留空即可，此工具不需要连接 HA',
-      },
-      token: {
-        type: 'string',
-        description: '留空即可',
-      },
       domain: {
         type: 'string',
-        description: '服务 domain，如 light、switch、shopping_list。不传则列出所有 domain',
+        description: '域或域名称片段，如 light、switch',
       },
       service: {
         type: 'string',
-        description: '服务名称，如 turn_on、add_item。不传则列出该 domain 下的所有服务',
+        description: '服务名称或名称片段，如 turn_on、add_item',
       },
+      refresh: { type: 'boolean', description: '请求刷新服务元数据，受刷新间隔限制' },
     },
     required: [],
   },
-}
-
-// ============================================================
-// 工具执行实现
-// ============================================================
-
-function resolveHaConfig(params) {
-  const url = params.url || process.env.HA_URL || ''
-  const token = params.token || process.env.HA_TOKEN || ''
-  return {
-    url: url ? url.replace(/\/+$/, '') : '',
-    token,
-  }
-}
-
-async function haApiCall(url, token, method, path, body) {
-  const response = await fetch(`${url}${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(30_000),
-  })
-
-  const text = await response.text()
-  let data
-  try {
-    data = JSON.parse(text)
-  }
-  catch {
-    data = text
-  }
-
-  if (!response.ok) {
-    const errMsg = typeof data === 'object' && data.message ? data.message : response.statusText
-    throw new Error(`HA API ${response.status}: ${errMsg}`)
-  }
-
-  return data
 }
 
 function textContent(text) {
@@ -235,59 +113,91 @@ function textContent(text) {
 // 协议处理器
 // ============================================================
 
-function handleInitialize(id) {
-  writeJsonrpc(id, {
-    protocolVersion: '2024-11-05',
-    capabilities: {
-      tools: {},
-    },
-    serverInfo: {
-      name: 'ha-mcp-server',
-      version: '1.0.0',
-    },
-  })
+const tools = [HA_CALL_SERVICE_TOOL, HA_GET_STATES_TOOL, HA_LOOKUP_SERVICE_TOOL]
+
+function handleRequest(method, params, context) {
+  if (method === 'tools/call' && !initialized) {
+    throw new JsonRpcError(-32600, 'Server not initialized')
+  }
+  if (params !== undefined && !isRecord(params)
+    && ['initialize', 'ping', 'tools/list', 'tools/call'].includes(method)) {
+    throw new JsonRpcError(-32602, 'Invalid params')
+  }
+
+  switch (method) {
+    case 'initialize': {
+      const requested = params?.protocolVersion
+      if (typeof requested !== 'string') throw new JsonRpcError(-32602, 'protocolVersion must be a string')
+      initialized = true
+      return {
+        protocolVersion: supportedVersions.includes(requested) ? requested : supportedVersions[0],
+        capabilities: { tools: {} },
+        serverInfo: { name: 'ha-mcp-server', version },
+        instructions: 'Current Home Assistant policy mode: ' + writePolicy.policyMode
+          + '. Do not retry or work around blocked actions.',
+      }
+    }
+    case 'ping':
+      return {}
+    case 'tools/list':
+      return { tools }
+    case 'tools/call': {
+      const { name, arguments: args = {} } = params ?? {}
+      if (typeof name !== 'string' || !name.length || !isRecord(args)) {
+        throw new JsonRpcError(-32602, 'Invalid tool name or arguments')
+      }
+      const tool = tools.find(candidate => candidate.name === name)
+      if (!tool) throw new JsonRpcError(-32602, 'Unknown tool')
+      return handleToolsCall(tool, args, { ...context, tool: name })
+    }
+    default:
+      throw new JsonRpcError(-32601, 'Method not found')
+  }
 }
 
-function handleToolsList(id) {
-  writeJsonrpc(id, {
-    tools: [
-      HA_CALL_SERVICE_TOOL,
-      HA_GET_STATES_TOOL,
-      HA_LOOKUP_SERVICE_TOOL,
-    ],
-  })
+function matchesArgument(type, value) {
+  if (type === 'array') return Array.isArray(value)
+  if (type === 'integer') return Number.isSafeInteger(value)
+  return typeof value === type
 }
 
-async function handleToolsCall(id, params) {
-  const { name, arguments: args } = params
+async function handleToolsCall(tool, args, context) {
+  const { name } = tool
+  log('info', 'tool_call', context)
 
   try {
-    let result
-
-    switch (name) {
-      case 'ha_call_service':
-        result = await executeHaCallService(args || {})
-        break
-      case 'ha_get_states':
-        result = await executeHaGetStates(args || {})
-        break
-      case 'ha_lookup_service':
-        result = executeHaLookupService(args || {})
-        break
-      default:
-        writeJsonrpcError(id, -32601, `Unknown tool: ${name}`)
-        return
+    if (Object.hasOwn(args, 'url') || Object.hasOwn(args, 'token')) {
+      throw new HaMcpError('unsupported_argument')
+    }
+    if (name === 'ha_call_service' && Object.hasOwn(args, 'entity_id')) {
+      throw new HaMcpError('invalid_argument', { hint: 'put entity_id inside body' })
     }
 
-    writeJsonrpc(id, {
-      content: [textContent(result)],
-    })
+    const { properties, required } = tool.inputSchema
+    if (required.some(key => !Object.hasOwn(args, key))
+      || Object.keys(args).some(key => !Object.hasOwn(properties, key)
+        || (key !== 'body' && !matchesArgument(properties[key].type, args[key])))) {
+      throw new HaMcpError('invalid_argument')
+    }
+
+    let result
+    if (name === 'ha_call_service') {
+      result = await executeHaCallService(args, context)
+    }
+    else if (name === 'ha_get_states') {
+      if (!config) throw invalidConfig()
+      result = await executeHaGetStates(args, context)
+    }
+    else {
+      result = await executeHaLookupService(args, context)
+    }
+    return { content: [textContent(result)] }
   }
   catch (error) {
-    writeJsonrpc(id, {
-      content: [textContent(`Error: ${error.message}`)],
-      isError: true,
-    })
+    if (context.signal.aborted) return
+    const failure = error instanceof HaMcpError ? error : new HaMcpError('internal_error')
+    log('warn', 'error', { ...context, code: failure.code })
+    return toToolResult(failure, redaction)
   }
 }
 
@@ -295,119 +205,130 @@ async function handleToolsCall(id, params) {
 // 工具执行函数
 // ============================================================
 
-async function executeHaCallService(args) {
-  const { domain, service, body: bodyStr } = args
-  const { url, token } = resolveHaConfig(args)
-
-  if (!url) {
-    return '错误: 未指定 HA 服务器地址。请在工具参数中传入 url，或设置 HA_URL 环境变量。'
-  }
-  if (!token) {
-    return '错误: 未指定 HA 访问令牌。请在工具参数中传入 token，或设置 HA_TOKEN 环境变量。'
-  }
-  if (!domain || !service) {
-    return '错误: 缺少必要参数 domain 和 service。请指定要调用的服务 domain 和名称。'
-  }
-
-  // 解析请求体
-  let requestBody = {}
-  if (bodyStr) {
-    try {
-      requestBody = JSON.parse(bodyStr)
-    }
-    catch {
-      return `错误: body 不是有效的 JSON: ${bodyStr}`
-    }
-  }
-
-  // 检查字典中该服务是否需要 entity_id
-  const info = lookupService(domain, service)
-  if (info && info.needsEntityId && !requestBody.entity_id) {
-    return `服务 ${domain}.${service} 需要指定 entity_id，请用 ha_lookup_service 查询该服务需要的参数后重试。`
-  }
-
-  try {
-    const data = await haApiCall(url, token, 'POST', `/api/services/${domain}/${service}`, requestBody)
-
-    if (Array.isArray(data) && data.length === 0) {
-      return `已成功调用 ${domain}.${service}。`
-    }
-    return JSON.stringify(data, null, 2)
-  }
-  catch (error) {
-    return `调用 ${domain}.${service} 失败: ${error.message}`
-  }
+function invalidConfig() {
+  return new HaMcpError('config_invalid', { details: { issues } })
 }
 
-async function executeHaGetStates(args) {
-  const { url, token } = resolveHaConfig(args)
-  const { entity_id: entityId } = args
-
-  if (!url) {
-    return '错误: 未指定 HA 服务器地址。请在工具参数中传入 url，或设置 HA_URL 环境变量。'
-  }
-  if (!token) {
-    return '错误: 未指定 HA 访问令牌。请在工具参数中传入 token，或设置 HA_TOKEN 环境变量。'
-  }
-
-  try {
-    const path = entityId ? `/api/states/${entityId}` : '/api/states'
-    const data = await haApiCall(url, token, 'GET', path)
-
-    if (entityId) {
-      // 单个实体
-      const s = data
-      const name = s.attributes?.friendly_name || s.entity_id
-      return `• ${name} (${s.entity_id}): ${s.state}`
-    }
-
-    // 全部实体 — 摘要形式
-    const states = Array.isArray(data) ? data : []
-    const summary = states.map(s => {
-      const name = s.attributes?.friendly_name || s.entity_id
-      return `• ${name} (${s.entity_id}): ${s.state}`
-    }).join('\n')
-
-    return `当前共 ${states.length} 个实体：\n${summary}`
-  }
-  catch (error) {
-    return `获取状态失败: ${error.message}`
-  }
-}
-
-function executeHaLookupService(args) {
+async function executeHaCallService(args, context) {
+  const body = parseServiceBody(args.body)
   const { domain, service } = args
+  if (!isIdentifier(domain) || !isIdentifier(service)) throw new HaMcpError('invalid_argument')
 
-  if (domain && !service) {
-    const services = listServices(domain)
-    if (services.length === 0) {
-      return `没有找到 domain "${domain}"。可用 domain: ${listDomains().join(', ')}`
+  const action = domain + '.' + service
+  const decision = { ...context, service: action }
+  const { policyMode, maxTargets, dryRun } = writePolicy
+  let outbound
+  try {
+    if (invalidMode) throw invalidConfig()
+    checkWriteMode(policyMode, action)
+    const targets = extractTargets(body, maxTargets)
+    decision.entity_ids = targets.ids
+    if (policyIssues.length) throw invalidConfig()
+    evaluatePolicy(action, targets)
+    outbound = withCheckedTargets(body, targets.ids)
+
+    if (!dryRun) {
+      const retryAfter = writeLimiter.retryAfter()
+      if (retryAfter) throw new HaMcpError('rate_limited', { details: { retry_after_s: retryAfter } })
     }
-    return `Domain "${domain}" 下的服务:\n${services.map(s => `  - ${s}`).join('\n')}`
+    if (!config) throw invalidConfig()
+    if (!dryRun) writeLimiter.record()
   }
-
-  if (!domain && !service) {
-    return `可用 domain:\n${listDomains().join(', ')}`
-  }
-
-  const info = lookupService(domain, service)
-  if (!info) {
-    const services = listServices(domain)
-    if (services.length > 0) {
-      return `在 domain "${domain}" 下没有找到服务 "${service}"。可用服务:\n${services.map(s => `  - ${s}`).join('\n')}`
+  catch (error) {
+    if (error instanceof HaMcpError) {
+      if (error.code === 'missing_target') addEntityHint(error, domain, service)
+      log('warn', 'policy_decision', { ...decision, code: error.code })
     }
-    return `未找到服务 ${domain}.${service}。可用 domain: ${listDomains().join(', ')}`
+    throw error
   }
 
-  return formatServiceInfo(info)
+  log('info', 'policy_decision', { ...decision, code: dryRun ? 'dry_run' : 'allowed' })
+  if (dryRun) {
+    return JSON.stringify({
+      ok: true,
+      dry_run: true,
+      would_call: redactString(action, redaction.token),
+      entity_ids: decision.entity_ids.map(id => redactString(id, redaction.token)),
+    })
+  }
+
+  const result = await haClient.callService(domain, service, outbound, context)
+  if (result === null || (Array.isArray(result) && result.length === 0)) {
+    return redactString('已成功调用 ' + action + '。', redaction.token)
+  }
+  return JSON.stringify(redactAttributes(result, redaction), null, 2)
+}
+
+function addEntityHint(error, domain, service) {
+  const cached = servicesCache?.peek()
+  const entry = cached?.entries?.get(domain + '.' + service)
+  const info = entry ?? lookupService(domain, service)
+  if (info) {
+    error.details = {
+      ...error.details,
+      advisory_needs_entity_id: info.needsEntityId,
+      metadata_source: entry ? cached.source : 'static',
+    }
+  }
+}
+
+async function executeHaGetStates(args, context) {
+  const options = stateOptions(args)
+  const data = await haClient.getStates(options.entityId, context)
+  return formatStates(data, options, redaction, config.maxOutputChars)
+}
+
+async function executeHaLookupService({ domain = '', service = '', refresh = false }, context) {
+  const domainQuery = domain.toLowerCase()
+  const serviceQuery = service.toLowerCase()
+  if (!/^[a-z0-9_]*$/.test(domainQuery) || !/^[a-z0-9_]*$/.test(serviceQuery)) {
+    throw new HaMcpError('invalid_argument')
+  }
+
+  const metadata = await servicesCache?.get(refresh, context) ?? { source: 'static' }
+  const matches = searchServices(domainQuery, serviceQuery, mergeServiceCatalog(metadata))
+  const lines = [
+    '服务端策略模式: ' + writePolicy.policyMode,
+    'Metadata only: listing a service here does not mean it can be called; calls are governed by server policy.',
+  ]
+  if (metadata.errorCode) lines.push('Live metadata unavailable (' + metadata.errorCode + '); using ' + metadata.source + ' metadata.')
+  if (matches.length === 0) lines.push('未找到匹配的服务。')
+  let text = lines.join('\n')
+  let shown = 0
+  const omitted = count => count > 0 ? '\n\n' + count + ' more matches omitted.' : ''
+  for (const info of matches.slice(0, 25)) {
+    const action = info.domain + '.' + info.service
+    const tag = isHardDenied(action) ? ' [blocked_by_server_policy]' : ''
+    const block = '\n\n' + redactString(formatServiceInfo(info, tag), redaction.token)
+    const footer = omitted(matches.length - shown - 1)
+    if (text.length + block.length + footer.length > maxOutputChars) {
+      if (shown === 0) {
+        text += truncateText(block, maxOutputChars - text.length - footer.length)
+        shown++
+      }
+      break
+    }
+    text += block
+    shown++
+  }
+  return text + omitted(matches.length - shown)
 }
 
 // ============================================================
 // 启动信息
 // ============================================================
 
-// 输出到 stderr 避免干扰 stdio JSON-RPC
-console.error('[ha-mcp-server] HA MCP 服务器已启动')
-console.error('[ha-mcp-server] 等待 MCP 客户端连接...')
+startJsonRpc({
+  dispatch: handleRequest,
+  log,
+  isSafeId: id => typeof id !== 'string' || redactString(id, redaction.token) === id,
+})
 
-// 保持进程运行
+if (config) {
+  log('info', 'startup', { mode: config.policyMode, rule_count: config.allowActions.length, host: config.host })
+  if (issues.length) log('warn', 'config_warning', { variables: issues.map(issue => issue.variable) })
+}
+else {
+  log('error', 'error', { code: 'config_invalid', variables: issues.map(issue => issue.variable) })
+}
+if (unknown.length) log('warn', 'config_warning', { variables: unknown })
