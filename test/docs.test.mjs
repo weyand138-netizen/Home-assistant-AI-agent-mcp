@@ -83,5 +83,5 @@ test('T9-05 npm includes all local modules and declares the documented runtime f
   for (const file of modules) await import(new URL('../lib/' + file, import.meta.url))
   const ignores = new Set((await read('.gitignore')).split(/\r?\n/))
   for (const name of ['.env', '.env.*', '*.log', 'node_modules/', 'coverage/']) assert.ok(ignores.has(name), name)
-  assert.match(await read('LICENSE'), /^MIT License\r?\n\r?\nCopyright \(c\) \[YEAR\] \[COPYRIGHT HOLDER\]/m)
+  assert.match(await read('LICENSE'), /^MIT License\r?\n\r?\nCopyright \(c\) 2026 Andwey\r?$/m)
 })
