@@ -1,0 +1,63 @@
+# Reviewed 2026-12-11. Revisit at Node 22 EOL (2027-04-30) or when a new LTS appears.
+# Node 18, 20 and 25 are EOL. Node 27 is alpha.
+# Checkout pin: actions/checkout v7.0.1.
+# Node setup pin: actions/setup-node v7.2.0.
+# JSON-compatible YAML allows offline validation with the built-in JSON parser.
+{
+  "name": "Tests",
+  "on": {
+    "pull_request": null,
+    "push": {
+      "branches": [
+        "main"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "test": {
+      "runs-on": "${{ matrix.os }}",
+      "timeout-minutes": 10,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "include": [
+            { "os": "ubuntu-latest", "node": "22" },
+            { "os": "ubuntu-latest", "node": "24" },
+            { "os": "ubuntu-latest", "node": "26" },
+            { "os": "windows-latest", "node": "24" }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+          "with": {
+            "node-version": "${{ matrix.node }}",
+            "package-manager-cache": false
+          }
+        },
+        {
+          "name": "Check JavaScript syntax",
+          "shell": "pwsh",
+          "run": "$files = @(git ls-files -- '*.mjs')\nif ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { exit 1 }\nforeach ($file in $files) {\n  node --check -- $file\n  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n}"
+        },
+        {
+          "name": "Run offline tests",
+          "env": {
+            "npm_config_offline": "true"
+          },
+          "run": "npm test"
+        }
+      ]
+    }
+  }
+}
