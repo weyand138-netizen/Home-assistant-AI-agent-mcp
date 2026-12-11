@@ -16,11 +16,13 @@
 
 | 工具 | 功能 | 必需参数 | 可选参数 |
 |---|---|---|---|
-| `ha_call_service` | 调用 HA 服务（开关灯、调温度等） | domain, service | url, token, body |
-| `ha_get_states` | 获取实体状态 | — | url, token, entity_id |
+| `ha_call_service` | 调用 HA 服务（开关灯、调温度等） | domain, service | body |
+| `ha_get_states` | 获取实体状态 | — | entity_id |
 | `ha_lookup_service` | 查询服务参数信息 | — | domain, service |
 
-所有工具都支持通过参数 `url` 和 `token` 传入 HA 凭证，也支持通过环境变量 `HA_URL` 和 `HA_TOKEN` 设置默认值。
+**凭证只放在本地。** 在启动 MCP 服务端的进程环境中设置 `HA_URL` 和 `HA_TOKEN`。不要把长期访问令牌贴进 AI 聊天、作为工具参数传递，或提交到仓库。若以前把真实令牌贴进过聊天，请在 Home Assistant 中撤销它并生成新令牌。
+
+**版本说明：** 本文档对应当前公开的旧版 `main`。它不具备尚未发布的默认只读或写入白名单保护。这里只更新了文档，没有改变运行时行为。
 
 ## 快速开始
 
@@ -55,9 +57,7 @@ node ha-mcp-server.mjs
 
 ### 其他 MCP 客户端
 
-在任何支持 MCP stdio 传输的客户端中，按相同方式配置即可。也可以不设置环境变量，在对话中直接传参：
-
-> "把客厅灯打开，HA 地址是 http://192.168.1.100:8123，令牌是 xxxxx"
+对支持 MCP stdio 的其他客户端，在其本地配置中为 MCP 服务端进程设置上述环境变量。聊天里只描述要做的事，例如「打开客厅灯」，不附带地址或令牌。
 
 ## 测试
 
