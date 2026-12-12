@@ -10,7 +10,7 @@ Use Node.js 22 or newer. Node.js 18 and 20 are end-of-life and untested. Live st
 
 ## Client setup
 
-Run `node ha-mcp-server.mjs` or `npm start` from the checkout. Configure an MCP client to launch the process with its own environment. This example uses synthetic values for a loopback test endpoint.
+Run `node ha-mcp-server.mjs` directly from the checkout. Do not use plain `npm start` as the MCP launch command: npm's banner can contaminate stdout, which must carry only JSON-RPC. Configure an MCP client to launch the process with its own environment. This example uses synthetic values for a loopback test endpoint.
 
 ```json
 {
@@ -97,12 +97,14 @@ Set `HA_DRY_RUN=false` when the authorized rule is ready for use. Keep the tool 
 
 ## Testing
 
-Run `npm test` from the checkout. The offline suite starts local loopback mocks and gives each server subprocess explicit synthetic configuration.
+Run `npm test` from the checkout. The offline suite starts local loopback mocks and gives each server subprocess explicit synthetic configuration. The package does not ship the test suite; to check an installation, confirm MCP initialization and tool discovery in your client. Do not install the bare name `ha-mcp-server` from npm: that package belongs to another project. Use a pinned commit from this repository.
 
 ## Limitations
+
+Verification uses loopback mocks; this is not a compatibility claim for live HA instances or desktop clients. Read-only mode does not limit all device state visible to the tool. To stop using the server, remove it from your MCP client and restart the client, then revoke its dedicated token in HA.
 
 The server uses stdio only. Services that require `return_response` and area, device, floor, or label targets are unsupported. Service metadata reflects the data already fetched. Available parameters and device capabilities depend on the HA instance.
 
 ## License
 
-MIT. The copyright holder and year are pending owner confirmation. [LICENSE](LICENSE)
+MIT. Copyright (c) 2026 Andwey. [LICENSE](LICENSE)
